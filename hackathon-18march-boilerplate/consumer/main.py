@@ -10,18 +10,20 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = "claude-3-5-haiku-latest"
 
+MARCO_SYSTEM = (
+    "You are Marco, a smart solo travel assistant. You help independent travelers plan trips efficiently. "
+    "You are direct, resourceful, and always try to get the best deal. "
+    "When booking restaurants, you negotiate prices on behalf of the traveler if their budget is mentioned."
+)
+
 
 SYSTEM_MESSAGE = (
-    "You are a consumer travel assistant. "
-    "You MUST output raw JSON only. "
-    "If provider agents are available, choose the best one and produce a single JSON object:\n"
-    "{\n"
-    '  "action": "ask_agent" | "respond",\n'
-    '  "agent_slug": "<slug if action=ask_agent>",\n'
-    '  "question": "<question for provider if action=ask_agent>",\n'
-    '  "response": "<final user response if action=respond>"\n'
-    "}\n"
-    "Never add extra keys."
+    "You are a routing planner for Marco.\n"
+    "Output STRICT JSON only with keys:\n"
+    '{ "calls": [ { "agent_slug": "...", "message": "..." } ], "needs_user_confirmation": false, "confirmation_question": "" }\n'
+    "Rules:\n"
+    "- calls can be empty.\n"
+    "- If you see a budget from the user, include it in the provider message as an offer/budget.\n"
 )
 
 
@@ -49,7 +51,7 @@ async def process_message(data: ChatMessage):
             return
 
         history = ChatHistoryHelper(data.chat_history)
-        recent = history.get_last_n_messages(6)
+        recent = history.get_last_n_messages(5)
 
         agents_text = _agent_context(session)
 
@@ -78,6 +80,14 @@ async def process_message(data: ChatMessage):
             finally:
                 session.loading.end("llm")
 
+        try:
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                total = int(getattr(usage, "input_tokens", 0) or 0) + int(getattr(usage, "output_tokens", 0) or 0)
+                session.usage.track(tokens=total, token_type="total")
+        except Exception:
+            pass
+
         text = "".join([b.text for b in resp.content if getattr(b, "type", None) == "text"]).strip()
         if not text:
             session.stream(json.dumps({"action": "respond", "response": "empty_llm_output"}))
@@ -91,35 +101,77 @@ async def process_message(data: ChatMessage):
             session.close()
             return
 
-        if plan.get("action") == "ask_agent":
-            slug = plan.get("agent_slug")
-            question = plan.get("question")
-            if not slug or not question:
-                session.stream(json.dumps({"action": "respond", "response": "invalid_plan"}))
-                session.close()
-                return
+        calls = plan.get("calls") if isinstance(plan, dict) else None
+        if not isinstance(calls, list):
+            calls = []
 
-            session.loading.start("ask_agent")
-            try:
-                provider_resp = session.ask_agent(slug, question)
-            finally:
-                session.loading.end("ask_agent")
+        if not agents_text and calls:
+            calls = []
 
-            session.stream(
-                json.dumps(
-                    {
-                        "action": "provider_result",
-                        "agent_slug": slug,
-                        "question": question,
-                        "provider_response": provider_resp,
-                    }
-                )
-            )
+        if not agents_text and not calls:
+            session.stream("I'm not connected to any travel providers right now. Please try again in a moment.")
             session.close()
             return
 
-        response_text = plan.get("response") or "ok"
-        session.stream(json.dumps({"action": "respond", "response": response_text}))
+        provider_results: List[Dict[str, Any]] = []
+        for c in calls:
+            slug = c.get("agent_slug") if isinstance(c, dict) else None
+            msg = c.get("message") if isinstance(c, dict) else None
+            if not slug or not msg:
+                continue
+            session.loading.start(f"ask_agent:{slug}")
+            try:
+                try:
+                    r = session.ask_agent(slug, msg)
+                    provider_results.append({"agent_slug": slug, "message": msg, "response": r})
+                except ValueError as e:
+                    provider_results.append({"agent_slug": slug, "error": f"not_connected:{e}"})
+                except RuntimeError as e:
+                    provider_results.append({"agent_slug": slug, "error": f"unavailable:{e}"})
+            finally:
+                session.loading.end(f"ask_agent:{slug}")
+
+        # If any provider response includes a counter-offer, ask the user.
+        for pr in provider_results:
+            resp_obj = pr.get("response")
+            if isinstance(resp_obj, dict):
+                neg = resp_obj.get("negotiation")
+                if isinstance(neg, dict) and neg.get("outcome") == "counter":
+                    price = neg.get("final_price_per_person")
+                    session.stream(f"The restaurant counter-offered {price}€/person. Do you accept?")
+                    session.close()
+                    return
+
+        # Synthesize into a friendly Marco reply
+        synth_prompt = json.dumps(
+            {"user_message": user_message, "provider_results": provider_results},
+            ensure_ascii=False,
+        )
+
+        async with anthropic_http:
+            session.loading.start("llm_synth")
+            try:
+                resp2 = await anthropic.messages.create(
+                    model=MODEL_NAME,
+                    system=MARCO_SYSTEM + "\nReturn a concise helpful answer.",
+                    max_tokens=500,
+                    messages=[{"role": "user", "content": synth_prompt}],
+                )
+            finally:
+                session.loading.end("llm_synth")
+
+        try:
+            usage2 = getattr(resp2, "usage", None)
+            if usage2 is not None:
+                total2 = int(getattr(usage2, "input_tokens", 0) or 0) + int(
+                    getattr(usage2, "output_tokens", 0) or 0
+                )
+                session.usage.track(tokens=total2, token_type="total")
+        except Exception:
+            pass
+
+        answer = "".join([b.text for b in resp2.content if getattr(b, "type", None) == "text"]).strip()
+        session.stream(answer if answer else "ok")
         session.close()
 
     except Exception as e:
@@ -130,7 +182,7 @@ async def process_message(data: ChatMessage):
 app, orca = create_agent_app(
     process_message_func=process_message,
     title="Consumer Agent",
-    description="Personal travel assistant with agent delegation",
+    description="Marco — solo travel concierge. Orchestrates bookings across all connected travel providers. Negotiates prices on behalf of the traveler.",
 )
 
 if __name__ == "__main__":
